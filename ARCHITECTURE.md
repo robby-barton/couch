@@ -164,12 +164,23 @@ couch-server (Node.js process)
 ### 3.2 Session Manager
 
 ```typescript
+// Fixed-size ring buffer for scrollback. Wraps around when full, so only the
+// most recent N bytes are retained. toBuffer() returns the contents in order.
+class ScrollbackRingBuffer {
+  private buf: Uint8Array;
+  private head = 0;
+  private full = false;
+  constructor(private capacity = 100 * 1024) { this.buf = new Uint8Array(capacity); }
+  write(data: Uint8Array): void { /* append, advance head, set full flag */ }
+  toBuffer(): Buffer { /* return contents in write order */ }
+}
+
 interface ManagedSession {
   id: string;                        // UUID — used for both --session-id and --resume
   name: string;
   status: "running" | "stopped" | "restarting" | "error";
   pty: IPty | null;                 // null if stopped
-  scrollbackBuffer: string;        // last N bytes of output for reconnection
+  scrollbackBuffer: ScrollbackRingBuffer; // capped ring buffer of raw PTY output for reconnection
   connectedClients: Set<WebSocket>;
   workingDirectory: string;
   createdAt: number;
@@ -181,9 +192,10 @@ interface ManagedSession {
 
 - **Spawn**: Generates a UUID and passes it to Claude Code via `claude --session-id <uuid>`, so the session ID is known at creation time (no output parsing needed). Forks via `node-pty.spawn()` in the specified working directory.
 - **Resume**: On daemon restart, reads session metadata from SQLite. When a client connects to a previously-running session, re-spawns with `claude --resume <uuid>` (same UUID from the original spawn).
-- **Scrollback buffer**: Maintains a circular buffer (default 100KB) of recent PTY output per session. When a client connects or reconnects, the buffer is replayed so the user sees recent context immediately.
+- **Startup reconciliation**: On daemon start: (1) all sessions with `status = 'running'` in SQLite are marked `stopped` — PTY processes do not survive a daemon restart; (2) kill any orphaned bwrap wrapper processes from a previous crash by scanning `/proc/*/environ` for `COUCH_DAEMON_PID=<previous-pid>` (same-UID, readable without root) and sending SIGTERM/SIGKILL to matched PIDs. The daemon PID is read from `~/.couch/daemon.json` before overwriting it. Using the specific daemon PID in the env var (instead of a generic marker) prevents killing processes from a concurrent daemon instance or unrelated sessions. Killing the bwrap wrapper also kills its sandboxed children (claude and any subprocesses). Note: bwrap's `--die-with-parent` watches the immediate parent (the node-pty helper process), not the Node.js server, so orphaned bwrap/claude processes can survive a server crash.
+- **Scrollback buffer**: Maintains a `ScrollbackRingBuffer` (default 100KB) of recent PTY output per session. The ring buffer uses a fixed-size `Uint8Array` with a write pointer that wraps around, so only the most recent output is retained. When a client connects or reconnects, the buffer contents are replayed in write order. On persist to SQLite, `toBuffer()` linearizes the ring contents in write order and the result is zlib-compressed. On load, the compressed blob is decompressed and written sequentially into a fresh `ScrollbackRingBuffer` — no attempt is made to restore the original head pointer or wrap state. If the buffer capacity was changed between persist and load, the data is truncated naturally by the ring buffer's wrap-around behavior. On replay (via `SCROLLBACK` frame), a full terminal reset sequence (`\x1bc` — RIS, Reset to Initial State) is prepended to clear all terminal state (colors, cursor position, alternate screen, bracketed paste, scroll region, etc.) from a potentially split ANSI escape sequence at the wrap point. Known limitation: RIS clears terminal modes that Claude Code may have set (e.g., application cursor keys) — these are re-established on the next interaction.
 - **Max session cap**: The daemon enforces a configurable `maxSessions` limit (default 10). Creating a session beyond this limit returns an error. This prevents runaway resource consumption.
-- **Cleanup**: Sessions where the Claude Code process has exited are marked `stopped`. Stopped sessions can be resumed. Sessions older than 30 days are pruned.
+- **Cleanup**: Sessions where the Claude Code process has exited are marked `stopped`. Stopped sessions can be resumed. Sessions older than 30 days are pruned. Expired/used setup codes, expired refresh tokens, and excess refresh tokens (keep only the 10 most recent per "forever" mode to prevent unbounded accumulation from repeated manual logins) are also pruned during the same cleanup pass.
 - **Hot-reload sandbox paths**: Bwrap namespaces are immutable after creation, so adding a new path requires a session restart. The session manager handles this transparently:
 
   ```
@@ -274,7 +286,7 @@ All paths (global and per-session) are validated before being passed to bwrap:
 - **Must be absolute** — no relative paths
 - **Must exist** — non-existent paths are rejected with a clear error
 - **Must be under approved roots** — by default, only paths under `$HOME` and `/tmp` are allowed. This prevents a stolen token from being used to bind-mount sensitive system directories like `/etc/shadow`. Approved roots are configurable via `sandbox.approvedRoots`.
-- **No symlink traversal** — paths are resolved with `realpath` before validation to prevent symlink escapes
+- **No symlink traversal** — paths are resolved with `realpath` and the **resolved** path is what gets passed to bwrap's `--bind` arguments. This means even if a symlink target changes after validation, bwrap mounts the path that was resolved at validation time, not the original symlink. **Residual TOCTOU risk**: the contents within a validated directory could theoretically change between validation and spawn (e.g., directory remount). This is an accepted risk for a single-user tool — the validation prevents category errors (binding `/etc`), not adversarial races on a machine you already control.
 
 ```typescript
 function validateSandboxPath(requestedPath: string, approvedRoots: string[]): string {
@@ -301,6 +313,13 @@ function validateSandboxPath(requestedPath: string, approvedRoots: string[]): st
     );
   }
 
+  // Reject overly broad paths — binding $HOME itself undermines the sandbox
+  const HOME = os.homedir();
+  const tooBroad = [HOME, "/", "/home", "/tmp", "/var"];
+  if (tooBroad.includes(resolved)) {
+    throw new Error(`Sandbox path too broad: ${resolved}. Bind specific subdirectories instead.`);
+  }
+
   return resolved;
 }
 ```
@@ -323,8 +342,13 @@ function spawnSession(
   resume: boolean,             // true = resuming an existing session
   additionalPaths?: SandboxPath[],
 ): IPty {
-  // First spawn: --session-id <uuid> sets the ID
-  // Resume: --resume <uuid> restores the session
+  // First spawn: --session-id <uuid> sets the internal session ID
+  // Resume: --resume <uuid> restores the session using that same ID
+  // NOTE: Phase 1 must verify this round-trip works — if --resume expects
+  // a different identifier than what --session-id sets, resume will silently
+  // start a fresh conversation instead.
+  // Fallback if --session-id doesn't exist: parse the session ID from Claude
+  // Code's startup output, or read it from ~/.claude session state files.
   const claudeArgs = resume
     ? ["--resume", sessionId]
     : ["--session-id", sessionId];
@@ -337,7 +361,7 @@ function spawnSession(
       cols: 80,
       rows: 24,
       cwd: workingDir,
-      env: { ...process.env, TERM: "xterm-256color", COUCH_SESSION: "1" },
+      env: { ...process.env, TERM: "xterm-256color", COUCH_DAEMON_PID: process.pid.toString() },
     });
   }
 
@@ -348,8 +372,21 @@ function spawnSession(
     // Device and process mounts
     "--dev", "/dev",
     "--proc", "/proc",
-    // Kill child if server dies
+    // Kill child if server dies (watches immediate parent = node-pty helper)
     "--die-with-parent",
+    // Clear inherited env to avoid leaking server secrets (API keys, DB paths, etc.)
+    // into sandboxed sessions. Only forward what claude needs.
+    "--clearenv",
+    "--setenv", "HOME", HOME,
+    "--setenv", "PATH", process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+    "--setenv", "TERM", "xterm-256color",
+    "--setenv", "SHELL", process.env.SHELL ?? "/bin/bash",
+    "--setenv", "USER", process.env.USER ?? "user",
+    "--setenv", "LANG", process.env.LANG ?? "en_US.UTF-8",
+    "--setenv", "COUCH_DAEMON_PID", process.pid.toString(),
+    // Forward API keys that Claude Code needs for authentication.
+    // Only specific known variables are forwarded — not the full env.
+    ...(process.env.ANTHROPIC_API_KEY ? ["--setenv", "ANTHROPIC_API_KEY", process.env.ANTHROPIC_API_KEY] : []),
   ];
 
   // --bind (read-write) mounts MUST come after --ro-bind / / to override it.
@@ -376,15 +413,21 @@ function spawnSession(
     bwrapArgs.push(sp.writable ? "--bind" : "--ro-bind", resolved, resolved);
   }
 
+  // Set working directory inside the namespace
+  bwrapArgs.push("--chdir", resolvedWorkingDir);
+
   // Separator + actual command
   bwrapArgs.push("--", "claude", ...claudeArgs);
 
+  // The env here is for the bwrap process itself (node-pty's outer spawn).
+  // The inner claude process gets its env from --clearenv + --setenv above.
+  // COUCH_DAEMON_PID on the outer process lets pgrep find orphaned bwrap wrappers.
   return pty.spawn("bwrap", bwrapArgs, {
     name: "xterm-256color",
     cols: 80,
     rows: 24,
-    cwd: resolvedWorkingDir,  // must match the resolved bind-mount path
-    env: { ...process.env, TERM: "xterm-256color", COUCH_SESSION: "1" },
+    cwd: resolvedWorkingDir,  // must match the bind-mount path inside the namespace (same as host path since we bind to the same location)
+    env: { TERM: "xterm-256color", COUCH_DAEMON_PID: process.pid.toString(), PATH: process.env.PATH ?? "" },
   });
 }
 ```
@@ -393,7 +436,7 @@ function spawnSession(
 
 ### 3.4 WebSocket Protocol
 
-Binary framing over WebSocket for efficiency. Each message is prefixed with a 1-byte type tag:
+Binary framing over WebSocket for efficiency. Each message is prefixed with a 1-byte type tag. The server sets `maxPayload: 64 * 1024` (64KB) on the WebSocket to prevent memory exhaustion from oversized INPUT frames:
 
 ```
 Message Types (client → server):
@@ -597,7 +640,7 @@ Key PWA behaviors:
 
 Base path: `/api/v1`
 
-**Authentication**: All endpoints require `Authorization: Bearer <token>` header.
+**Authentication**: All endpoints require `Authorization: Bearer <token>` header, except `/api/v1/health` (unauthenticated, for monitoring/tunnel health checks) and the `/api/v1/auth/*` endpoints (which handle authentication itself).
 
 ```
 POST   /api/v1/auth/setup
@@ -678,13 +721,16 @@ GET    /api/v1/health
 ### 5.2 WebSocket Endpoint
 
 ```
-GET /ws/:sessionId
-  Headers:  Authorization: Bearer <jwt>
+GET /ws/:sessionId?token=<jwt>
   Upgrade:  websocket
 ```
 
+**Versioning note**: The WebSocket endpoint is outside the `/api/v1` namespace because it uses a different protocol (binary framing, not REST). If the WebSocket protocol changes in the future, add a `/ws/v2/` path convention rather than breaking existing clients.
+
+**Note**: The JWT is passed as a query parameter because the browser `WebSocket` API (`new WebSocket(url)`) does not support setting custom headers. The short-lived JWT (15 min) limits exposure. HTTPS (via tunnel) encrypts the URL in transit, but query parameters may appear in reverse proxy logs, tunnel service logs (e.g., Cloudflare dashboard), and browser history. Mitigations: the server must not log the `token` query parameter, and the 15-minute JWT expiry limits the window if a token is extracted from logs.
+
 On connection:
-1. Server validates JWT
+1. Server validates JWT from the `token` query parameter
 2. Server sends `SCROLLBACK` frame with buffered recent output
 3. Server sends `STATE` frame with current session state
 4. Bidirectional streaming begins
@@ -722,7 +768,7 @@ export const SandboxPathSchema = z.object({
 
 export const CreateSessionSchema = z.object({
   name: z.string().min(1).max(200),
-  workingDirectory: z.string().min(1),
+  workingDirectory: z.string().min(1).max(4096).refine(p => p.startsWith("/"), "Must be an absolute path"),
   additionalPaths: z.array(SandboxPathSchema).optional(),
 });
 
@@ -748,9 +794,10 @@ This is a single-user system (your own dev machine), so the auth model is simple
      - A **persistent pre-shared token** (256-bit, stored hashed) — the long-lived secret, usable for manual login.
      - A **one-time setup code** (separate token, short-lived) — embedded in the QR code URL for frictionless first-time setup.
    - The terminal displays a QR code encoding a URL like: `http://<host>:3400/setup#code=<one-time-setup-code>`
+   - **LAN security note**: On LAN without a tunnel, this URL is HTTP (no TLS). The one-time code is in the fragment (never sent over HTTP), but the subsequent `POST /api/v1/auth/setup` request body and the returned JWT/refresh tokens travel in plaintext. The 5-minute expiry and one-time use limit the window, but for untrusted networks, use Cloudflare Tunnel or Tailscale to get HTTPS.
    - **Security properties of the setup code**:
      - **One-time use**: Invalidated immediately after successful redemption. A second scan does nothing.
-     - **Short-lived**: Expires after 5 minutes. After that, `couch token --setup` generates a fresh one.
+     - **Short-lived**: Expires after 5 minutes. After that, `couch token --setup` generates a fresh one. Generating a new setup code invalidates (marks as used) all existing unredeemed codes, so at most one valid code exists at a time.
      - **Fragment-only**: The code is in the URL fragment (`#code=...`), not a query parameter (`?code=...`). Fragments are never sent to the server in HTTP requests, so they don't appear in server logs, proxy logs, or browser history as part of the URL path. The client reads it via `window.location.hash` and sends it in the POST body.
      - **Stored hashed**: The setup code is stored as an argon2 hash server-side, same as the pre-shared token.
    - **Setup flow on phone**:
@@ -769,7 +816,7 @@ This is a single-user system (your own dev machine), so the auth model is simple
 3. **API calls**: All REST and WebSocket requests use the access JWT in the `Authorization` header.
 4. **Silent renewal**: When the access JWT expires (or is about to), the client calls `/api/v1/auth/refresh` with the refresh token to get a new access JWT. This happens transparently — the user never sees a login screen after the initial QR scan.
 5. **WebSocket re-auth**: When a WebSocket connection detects an auth error, the client refreshes the JWT and reconnects automatically without dropping the session.
-6. **Token rotation**: `couch token --rotate` generates a new pre-shared token and invalidates all refresh tokens and setup codes, forcing re-authentication.
+6. **Token rotation**: `couch token --rotate` generates a new pre-shared token, regenerates the JWT signing secret (instantly invalidating all outstanding access JWTs), and invalidates all refresh tokens and setup codes, forcing immediate re-authentication.
 
 ```typescript
 // Server-side auth setup
@@ -809,12 +856,14 @@ function parseRefreshTokenLifetime(): RefreshTokenLifetime {
   return { days };
 }
 
+// NOTE: Config is read once at startup. Changes via `couch config set` require
+// a daemon restart to take effect. This is acceptable for a single-user daemon —
+// config changes are rare and a restart is cheap.
 const REFRESH_TOKEN_LIFETIME = parseRefreshTokenLifetime();
 
-async function verifyToken(token: string, storedHash: string): Promise<AuthResult | null> {
-  const valid = await verify(storedHash, token);
-  if (!valid) return null;
-
+// Shared token issuance — single source of truth for JWT + refresh token creation.
+// Called by verifyToken, redeemSetupCode, and any future auth path.
+async function issueTokenPair(): Promise<AuthResult> {
   const accessToken = await new SignJWT({ sub: "owner" })
     .setProtectedHeader({ alg: "HS256" })
     .setExpirationTime("15m")
@@ -835,6 +884,12 @@ async function verifyToken(token: string, storedHash: string): Promise<AuthResul
   return { accessToken, refreshToken };
 }
 
+async function verifyToken(token: string, storedHash: string): Promise<AuthResult | null> {
+  const valid = await verify(storedHash, token);
+  if (!valid) return null;
+  return issueTokenPair();
+}
+
 async function refreshAccessToken(refreshToken: string): Promise<string | null> {
   // Look up by SHA-256 hash of the submitted token (indexed, fast)
   const lookupHash = createHash("sha256").update(refreshToken).digest("hex");
@@ -852,37 +907,20 @@ async function refreshAccessToken(refreshToken: string): Promise<string | null> 
 }
 
 async function redeemSetupCode(code: string): Promise<AuthResult | null> {
-  // Find a valid (unused, non-expired) setup code
+  // Find the valid (unused, non-expired) setup code. At most 1 exists because
+  // generating a new code invalidates all previous ones. LIMIT 1 as a safety net.
   const rows = db.prepare(
-    "SELECT id, code_hash FROM setup_codes WHERE used = 0 AND expires_at > ?"
+    "SELECT id, code_hash FROM setup_codes WHERE used = 0 AND expires_at > ? LIMIT 1"
   ).all(Date.now());
-
-  // Check the submitted code against each valid hash (typically only 1 active code)
   for (const row of rows) {
     if (await verify(row.code_hash, code)) {
-      // Atomically mark as used — prevents TOCTOU race where two concurrent
-      // requests could both redeem the same one-time code
+      // Atomically mark as used — prevents two concurrent requests from both
+      // redeeming the same code. Note: concurrent requests may still each run
+      // argon2 verify (wasted compute), but the rate limiter (5/min) bounds this.
       const result = db.prepare("UPDATE setup_codes SET used = 1 WHERE id = ? AND used = 0").run(row.id);
       if (result.changes === 0) return null; // already redeemed by another request
 
-      // Issue tokens (same as verifyToken)
-      const accessToken = await new SignJWT({ sub: "owner" })
-        .setProtectedHeader({ alg: "HS256" })
-        .setExpirationTime("15m")
-        .sign(JWT_SECRET);
-
-      const refreshToken = randomBytes(48).toString("base64url");
-      const expiresAt = REFRESH_TOKEN_LIFETIME === "forever"
-        ? null
-        : Date.now() + REFRESH_TOKEN_LIFETIME.days * 24 * 60 * 60 * 1000;
-
-      const lookupHash = createHash("sha256").update(refreshToken).digest("hex");
-      const tokenHash = await hash(refreshToken);
-      db.prepare(
-        "INSERT INTO refresh_tokens (lookup_hash, token_hash, expires_at) VALUES (?, ?, ?)"
-      ).run(lookupHash, tokenHash, expiresAt);
-
-      return { accessToken, refreshToken };
+      return issueTokenPair();
     }
   }
 
@@ -907,7 +945,11 @@ function saveTokens(tokens: { accessToken: string; refreshToken: string }) {
   localStorage.setItem("refresh_token", refreshToken);
 }
 
-// Transparent token refresh — the user scans the QR code once and stays logged in
+// Transparent token refresh — the user scans the QR code once and stays logged in.
+// NOTE: Refresh tokens are intentionally long-lived and reusable (not rotated per use).
+// Multiple concurrent 401→refresh flows are safe because they all use the same valid token.
+// If rotation is ever added, this needs a refresh mutex to prevent one call from
+// invalidating another's token.
 async function fetchWithAuth(url: string, options: RequestInit = {}): Promise<Response> {
   let res = await fetch(url, {
     ...options,
@@ -942,18 +984,18 @@ Server-side rate limiting protects against brute-force attacks and resource exha
 
 **Implementation**: Hono middleware using an in-memory sliding window counter per IP.
 
-| Scope | Limit | Lockout | Why |
+| Scope | Limit | Window | Why |
 |---|---|---|---|
-| `/api/v1/auth/setup` | 5 req/min per IP | 15 min | One-time codes — no reason for rapid retries |
-| `/api/v1/auth/verify` | 5 req/min per IP | 15 min | Prevents brute-forcing the pre-shared token |
-| `/api/v1/auth/refresh` | 10 req/min per IP | 5 min | Slightly higher — client may retry on transient failures |
-| All other `/api/*` | 60 req/min per IP | 1 min | General protection against flooding |
-| WebSocket connections | 5 new connections/min per IP | 5 min | Prevents connection exhaustion |
+| `/api/v1/auth/setup` | 5 req per IP | 1 min | One-time codes — no reason for rapid retries |
+| `/api/v1/auth/verify` | 5 req per IP | 1 min | Prevents brute-forcing the pre-shared token |
+| `/api/v1/auth/refresh` | 10 req per IP | 1 min | Slightly higher — client may retry on transient failures |
+| All other `/api/*` | 60 req per IP | 1 min | General protection against flooding |
+| WebSocket connections | 10 new connections per IP | 1 min | Allows for flaky mobile network reconnections |
 
 **Behavior on rate limit**:
-- Returns `429 Too Many Requests` with `Retry-After` header
-- Auth endpoints: progressive delay on consecutive failures (1s, 2s, 4s, 8s) before responding, making brute-force impractically slow
-- Lockout events are logged with timestamp and IP for monitoring
+- Returns `429 Too Many Requests` with `Retry-After` header indicating when the sliding window resets
+- All limits use `hono-rate-limiter`'s sliding window counter — after the window passes, the client gets fresh attempts
+- Rate limit events are logged with timestamp and IP for monitoring
 
 ```typescript
 import { rateLimiter } from "hono-rate-limiter";
@@ -994,11 +1036,17 @@ const apiLimiter = rateLimiter({
   keyGenerator: (c) => getClientIp(c),
 });
 
-// WebSocket connections — separate limiter since /ws is outside /api
+// WebSocket connections — separate limiter since /ws is outside /api.
+// 10/min allows for flaky mobile networks (WiFi↔cellular transitions) without
+// locking the user out. Client reconnection backoff must start at ≥6s to stay
+// within budget.
 const wsLimiter = rateLimiter({
   windowMs: 60 * 1000,
-  limit: 5,
+  limit: 10,
   keyGenerator: (c) => getClientIp(c),
+  // Note: browser WebSocket API does not expose HTTP response bodies on upgrade
+  // failure — the client just sees a failed connection. The client's reconnection
+  // backoff (starting at ≥6s) inherently stays within the 10/min budget.
   handler: (c) => c.json({ error: "Too many connections. Try again later." }, 429),
 });
 
@@ -1010,12 +1058,14 @@ const authRefreshLimiter = rateLimiter({
   handler: (c) => c.json({ error: "Too many refresh attempts. Try again later." }, 429),
 });
 
-// Apply to routes — order matters: specific routes before wildcards
-app.use("/api/v1/auth/refresh", authRefreshLimiter);  // 10 req/min
-app.use("/api/v1/auth/*", authLimiter);                // 5 req/min (setup, verify)
+// Apply to routes — each endpoint gets exactly one rate limiter to avoid double-counting.
+// Do NOT use wildcard "/api/v1/auth/*" as it would also match /auth/refresh.
+app.use("/api/v1/auth/setup", authLimiter);            // 5 req/min
+app.use("/api/v1/auth/verify", authLimiter);           // 5 req/min
+app.use("/api/v1/auth/refresh", authRefreshLimiter);   // 10 req/min
 app.use("/api/v1/sessions/*", apiLimiter);             // 60 req/min
 app.use("/api/v1/health", apiLimiter);                 // 60 req/min
-app.use("/ws/*", wsLimiter);                           // 5 connections/min
+app.use("/ws/*", wsLimiter);                           // 10 connections/min
 ```
 
 **Note on IP detection**: The rate limiter defaults to the socket remote address, which is safe on LAN where there is no proxy. Proxy headers (`x-forwarded-for`, `cf-connecting-ip`) are only trusted when `trustProxy` is explicitly configured — otherwise they are ignored, preventing IP spoofing by LAN clients. Set `couch config set trustProxy cloudflare` when behind Cloudflare Tunnel, or `couch config set trustProxy proxy` behind a generic reverse proxy.
@@ -1028,15 +1078,21 @@ app.use("/ws/*", wsLimiter);                           // 5 connections/min
 - The short-lived access JWT limits exposure if a token is intercepted over the network.
 - For users who expose this over the internet (via tunnel), HTTPS is assumed. The token prevents unauthorized access.
 
+### CSRF Protection
+
+Authenticated endpoints require `Authorization: Bearer <token>` — browsers do not add custom headers on cross-origin requests without CORS preflight, providing implicit CSRF protection. The auth endpoints (`/auth/setup`, `/auth/verify`) accept JSON POST bodies without an Authorization header, but cross-origin `Content-Type: application/json` requests trigger CORS preflight, which is denied since the server sets no `Access-Control-Allow-Origin` header. **Do not add permissive CORS headers to auth endpoints.**
+
 ### Network Access Patterns
 
-For MVP, the server binds to `0.0.0.0:3400` (configurable). Access scenarios:
+For MVP, the server binds to `127.0.0.1:3400` by default (configurable). This prevents LAN exposure of plaintext tokens on shared networks. For phone access on LAN, explicitly set `couch config set bind 0.0.0.0` — the daemon logs a warning when binding to `0.0.0.0` without a tunnel configured, reminding the user that tokens travel in plaintext over HTTP. Access scenarios:
 
 1. **Same LAN**: Phone connects to `http://<machine-ip>:3400`. Works immediately.
 2. **Remote via tunnel**: Use Cloudflare Tunnel, Tailscale, or ngrok to expose the port. The tunnel provides HTTPS. This is the recommended production setup. Pair with Cloudflare Access for an additional auth layer at the edge.
 3. **Remote via Tailscale**: Encrypted mesh VPN, no port exposure. Access via Tailscale IP or MagicDNS hostname.
 
 The architecture doc does not prescribe a specific tunnel solution — the server is tunnel-agnostic.
+
+**Important**: When using a tunnel, all requests arrive from the tunnel process on localhost. With `trustProxy` defaulting to `false`, rate limiting treats all traffic as a single IP. You **must** configure `couch config set trustProxy cloudflare` (or `proxy`) when using a tunnel, otherwise rate limiting is ineffective. The daemon logs a warning at startup if all connections share the same IP within a short window, suggesting `trustProxy` may need to be configured.
 
 ---
 
@@ -1051,7 +1107,7 @@ CREATE TABLE sessions (
   status          TEXT NOT NULL DEFAULT 'stopped',  -- running | stopped | restarting | error
   working_directory TEXT NOT NULL,
   additional_paths TEXT,                   -- JSON array of {path, writable} objects for per-session sandbox paths
-  scrollback      BLOB,                    -- compressed recent output
+  scrollback      BLOB,                    -- raw PTY output bytes (zlib-compressed when persisted, decompressed on load)
   created_at      INTEGER NOT NULL,        -- unix timestamp ms
   last_active_at  INTEGER NOT NULL,        -- unix timestamp ms
   error_message   TEXT                     -- populated when status = 'error'
@@ -1195,8 +1251,9 @@ Goal: Connect phone to a single Claude Code session and interact with it.
 - [ ] Client: Single-page with xterm.js rendering
 - [ ] Client: Basic input bar (text field + enter)
 - [ ] Client: Connect to WebSocket, display output
-- [ ] Minimal static token auth (bind to 0.0.0.0 for phone testing; require `Authorization: Bearer <token>` — token generated at startup, printed to console, ephemeral — no SQLite yet)
+- [ ] Minimal static token auth (default bind `127.0.0.1`, use `--bind 0.0.0.0` for phone testing on LAN; require `Authorization: Bearer <token>` — token generated at startup, printed to console, ephemeral — no SQLite yet). **Note**: Phase 1 auth is intentionally throwaway — it will be replaced entirely by JWT + refresh tokens in Phase 3. Do not over-invest in the static token implementation.
 - [ ] No persistence (sessions and token lost on restart — re-auth on next start)
+- [ ] Validate `--session-id` / `--resume` round-trip: spawn with `claude --session-id <uuid>`, kill, then `claude --resume <uuid>` — confirm it restores the conversation. This is a core assumption that must be verified early.
 
 **Deliverable**: Type on phone, see Claude Code respond in real time.
 
