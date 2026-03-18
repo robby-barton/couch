@@ -6,7 +6,7 @@ import type { SandboxPath } from "@couch/shared";
 
 const HOME = homedir();
 
-const BUILTIN_RW_PATHS = [`${HOME}/.claude`, "/tmp", `${HOME}/.npm`, `${HOME}/.cache`];
+const BUILTIN_RW_PATHS = [`${HOME}/.claude`, "/tmp", `${HOME}/.npm`, `${HOME}/.cache`, `${HOME}/.local`];
 
 function isBwrapAvailable(): boolean {
   try {
@@ -79,23 +79,14 @@ export function buildBwrapArgs(
 ): string[] {
   const bwrapArgs: string[] = [
     "--ro-bind", "/", "/",
-    "--dev", "/dev",
+    // Home directory needs RW for dotfiles like .claude.json.lock
+    "--bind", HOME, HOME,
+    "--dev-bind", "/dev", "/dev",
     "--proc", "/proc",
     "--die-with-parent",
-    "--clearenv",
-    "--setenv", "HOME", HOME,
-    "--setenv", "PATH", process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
     "--setenv", "TERM", "xterm-256color",
-    "--setenv", "SHELL", process.env.SHELL ?? "/bin/bash",
-    "--setenv", "USER", process.env.USER ?? "user",
-    "--setenv", "LANG", process.env.LANG ?? "en_US.UTF-8",
     "--setenv", "COUCH_DAEMON_PID", process.pid.toString(),
   ];
-
-  // Forward API keys
-  if (process.env.ANTHROPIC_API_KEY) {
-    bwrapArgs.push("--setenv", "ANTHROPIC_API_KEY", process.env.ANTHROPIC_API_KEY);
-  }
 
   // Built-in read-write paths
   for (const p of BUILTIN_RW_PATHS) {

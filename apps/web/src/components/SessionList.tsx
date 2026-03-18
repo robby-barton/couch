@@ -9,7 +9,7 @@ interface SessionListProps {
   onSelect: (id: string) => void;
   onResume: (id: string) => void;
   onDelete: (id: string) => void;
-  onCreate: (workingDirectory: string, name?: string) => void;
+  onCreate: (workingDirectory: string, name?: string) => Promise<void>;
 }
 
 export default function SessionList({
@@ -22,6 +22,8 @@ export default function SessionList({
   onCreate,
 }: SessionListProps) {
   const [newDir, setNewDir] = useState("");
+  const [createError, setCreateError] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", overflow: "hidden" }}>
@@ -63,12 +65,22 @@ export default function SessionList({
           flexShrink: 0,
         }}
       >
+        {createError && (
+          <p style={{ color: "#f7768e", margin: "0 0 8px 0", fontSize: "13px" }}>{createError}</p>
+        )}
         <form
-          onSubmit={(e) => {
+          onSubmit={async (e) => {
             e.preventDefault();
-            if (newDir) {
-              onCreate(newDir);
+            if (!newDir || creating) return;
+            setCreating(true);
+            setCreateError(null);
+            try {
+              await onCreate(newDir);
               setNewDir("");
+            } catch (err) {
+              setCreateError(err instanceof Error ? err.message : "Failed to create session");
+            } finally {
+              setCreating(false);
             }
           }}
           style={{ display: "flex", gap: "8px" }}
@@ -78,6 +90,7 @@ export default function SessionList({
             value={newDir}
             onChange={(e) => setNewDir(e.target.value)}
             placeholder="Working directory (e.g. /home/user/project)"
+            disabled={creating}
             style={{
               flex: 1,
               padding: "10px 14px",
@@ -87,23 +100,25 @@ export default function SessionList({
               borderRadius: "8px",
               fontSize: "14px",
               outline: "none",
+              opacity: creating ? 0.6 : 1,
             }}
           />
           <button
             type="submit"
+            disabled={creating}
             style={{
               padding: "10px 18px",
-              background: "#9ece6a",
+              background: creating ? "#565f89" : "#9ece6a",
               color: "#1a1b26",
               border: "none",
               borderRadius: "8px",
               fontWeight: "bold",
               fontSize: "14px",
-              cursor: "pointer",
+              cursor: creating ? "default" : "pointer",
               flexShrink: 0,
             }}
           >
-            New
+            {creating ? "..." : "New"}
           </button>
         </form>
       </div>

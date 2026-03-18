@@ -46,9 +46,9 @@ export function spawnPty(opts: SpawnPtyOptions): IPty {
     rows,
     cwd: resolvedWorkingDir,
     env: {
+      ...process.env,
       TERM: "xterm-256color",
       COUCH_DAEMON_PID: process.pid.toString(),
-      PATH: process.env.PATH ?? "",
     },
   });
 }

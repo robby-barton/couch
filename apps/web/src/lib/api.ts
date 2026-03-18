@@ -1,5 +1,11 @@
 import type { Session } from "@couch/shared";
 
+let onUnauthorized: (() => void) | null = null;
+
+export function setOnUnauthorized(handler: () => void): void {
+  onUnauthorized = handler;
+}
+
 function getToken(): string {
   return localStorage.getItem("couch_token") ?? "";
 }
@@ -13,6 +19,12 @@ async function apiFetch(path: string, opts: RequestInit = {}): Promise<Response>
       ...opts.headers,
     },
   });
+
+  if (res.status === 401) {
+    localStorage.removeItem("couch_token");
+    onUnauthorized?.();
+  }
+
   return res;
 }
 
@@ -31,7 +43,7 @@ export async function createSession(opts: {
     body: JSON.stringify(opts),
   });
   if (!res.ok) {
-    const err = await res.json();
+    const err = await res.json().catch(() => ({}));
     throw new Error(err.error ?? "Failed to create session");
   }
   return res.json();

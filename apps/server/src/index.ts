@@ -7,10 +7,15 @@ import { SessionManager } from "./session/manager.js";
 import { writeFileSync, readFileSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
-import { getSandboxConfig } from "./session/sandbox.js";
+import { getSandboxConfig, setSandboxConfig } from "./session/sandbox.js";
 
 const port = parseInt(process.argv.find((_, i, a) => a[i - 1] === "--port") ?? "3400", 10);
 const bind = process.argv.find((_, i, a) => a[i - 1] === "--bind") ?? "0.0.0.0";
+const noSandbox = process.argv.includes("--no-sandbox");
+
+if (noSandbox) {
+  setSandboxConfig({ enabled: false });
+}
 
 // Initialize database
 const db = initDb();

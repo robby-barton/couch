@@ -79,7 +79,6 @@ export function attachWebSocket(server: Server, sessionManager: SessionManager):
 
     ws.on("close", () => {
       session.connectedClients.delete(ws);
-      // Don't kill PTY on disconnect — session stays alive
     });
   });
 }

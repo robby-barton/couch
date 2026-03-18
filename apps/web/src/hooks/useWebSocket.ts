@@ -15,12 +15,12 @@ import {
 export interface UseWebSocketOptions {
   token: string;
   sessionId?: string;
+  onOutput?: (data: Uint8Array) => void;
 }
 
 export interface UseWebSocketReturn {
   connected: boolean;
   reconnecting: boolean;
-  outputData: Uint8Array | null;
   sendInput: (data: Uint8Array) => void;
   sendResize: (cols: number, rows: number) => void;
   sendPing: () => void;
@@ -30,11 +30,13 @@ const MIN_RECONNECT_DELAY = 1000;
 const MAX_RECONNECT_DELAY = 30000;
 const MIN_RECONNECT_INTERVAL = 6000;
 
-export function useWebSocket({ token, sessionId }: UseWebSocketOptions): UseWebSocketReturn {
+export function useWebSocket({ token, sessionId, onOutput }: UseWebSocketOptions): UseWebSocketReturn {
   const wsRef = useRef<WebSocket | null>(null);
+  const onOutputRef = useRef(onOutput);
+  onOutputRef.current = onOutput;
+
   const [connected, setConnected] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
-  const [outputData, setOutputData] = useState<Uint8Array | null>(null);
   const reconnectAttempt = useRef(0);
   const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastConnectTime = useRef(0);
@@ -50,6 +52,8 @@ export function useWebSocket({ token, sessionId }: UseWebSocketOptions): UseWebS
     wsRef.current = ws;
 
     ws.onopen = () => {
+      // Only update state if this is still the active WebSocket
+      if (wsRef.current !== ws) return;
       setConnected(true);
       setReconnecting(false);
       reconnectAttempt.current = 0;
@@ -57,6 +61,9 @@ export function useWebSocket({ token, sessionId }: UseWebSocketOptions): UseWebS
     };
 
     ws.onclose = (event) => {
+      // Only update state if this is still the active WebSocket
+      if (wsRef.current !== ws) return;
+
       setConnected(false);
       wsRef.current = null;
 
@@ -90,10 +97,9 @@ export function useWebSocket({ token, sessionId }: UseWebSocketOptions): UseWebS
       switch (frame.type) {
         case SERVER_OUTPUT:
         case SERVER_SCROLLBACK:
-          setOutputData(frame.payload);
+          onOutputRef.current?.(frame.payload);
           break;
         case SERVER_STATE:
-          // TODO: handle state changes
           break;
         case SERVER_PONG:
           break;
@@ -107,8 +113,9 @@ export function useWebSocket({ token, sessionId }: UseWebSocketOptions): UseWebS
     return () => {
       if (reconnectTimer.current) clearTimeout(reconnectTimer.current);
       if (wsRef.current) {
-        wsRef.current.close(1000);
+        const ws = wsRef.current;
         wsRef.current = null;
+        ws.close(1000);
       }
       setConnected(false);
       setReconnecting(false);
@@ -134,5 +141,5 @@ export function useWebSocket({ token, sessionId }: UseWebSocketOptions): UseWebS
     }
   }, []);
 
-  return { connected, reconnecting, outputData, sendInput, sendResize, sendPing };
+  return { connected, reconnecting, sendInput, sendResize, sendPing };
 }

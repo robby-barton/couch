@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback } from "react";
 import type { Session } from "@couch/shared";
 import { fetchSessions, createSession, resumeSession, deleteSession } from "../lib/api.js";
 
-export function useSessions() {
+export function useSessions(active: boolean) {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -21,8 +21,10 @@ export function useSessions() {
   }, []);
 
   useEffect(() => {
-    refresh();
-  }, [refresh]);
+    if (active) {
+      refresh();
+    }
+  }, [active, refresh]);
 
   const create = useCallback(
     async (workingDirectory: string, name?: string) => {

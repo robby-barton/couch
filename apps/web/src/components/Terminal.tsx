@@ -1,62 +1,74 @@
-import { useEffect, useRef, useCallback } from "react";
+import { useEffect, useRef, useCallback, useImperativeHandle, forwardRef } from "react";
 import { createTerminal, type TerminalInstance } from "../lib/terminal.js";
 import "@xterm/xterm/css/xterm.css";
+
+export interface TerminalHandle {
+  write: (data: Uint8Array) => void;
+  getDimensions: () => { cols: number; rows: number } | null;
+}
 
 interface TerminalProps {
   onData?: (data: Uint8Array) => void;
   onResize?: (cols: number, rows: number) => void;
-  writeData?: Uint8Array | null;
 }
 
-export default function TerminalView({ onData, onResize, writeData }: TerminalProps) {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const instanceRef = useRef<TerminalInstance | null>(null);
-  const resizeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+const TerminalView = forwardRef<TerminalHandle, TerminalProps>(
+  function TerminalView({ onData, onResize }, ref) {
+    const containerRef = useRef<HTMLDivElement>(null);
+    const instanceRef = useRef<TerminalInstance | null>(null);
+    const resizeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const handleResize = useCallback(() => {
-    if (!instanceRef.current) return;
-    const { fitAddon, terminal } = instanceRef.current;
-    fitAddon.fit();
+    useImperativeHandle(ref, () => ({
+      write(data: Uint8Array) {
+        instanceRef.current?.terminal.write(data);
+      },
+      getDimensions() {
+        if (!instanceRef.current) return null;
+        const { terminal } = instanceRef.current;
+        return { cols: terminal.cols, rows: terminal.rows };
+      },
+    }));
 
-    // Debounce resize events (150ms)
-    if (resizeTimerRef.current) clearTimeout(resizeTimerRef.current);
-    resizeTimerRef.current = setTimeout(() => {
-      onResize?.(terminal.cols, terminal.rows);
-    }, 150);
-  }, [onResize]);
+    const handleResize = useCallback(() => {
+      if (!instanceRef.current) return;
+      const { fitAddon, terminal } = instanceRef.current;
+      fitAddon.fit();
 
-  useEffect(() => {
-    if (!containerRef.current) return;
-
-    const inst = createTerminal(containerRef.current);
-    instanceRef.current = inst;
-
-    const encoder = new TextEncoder();
-    inst.terminal.onData((data) => {
-      onData?.(encoder.encode(data));
-    });
-
-    const observer = new ResizeObserver(() => handleResize());
-    observer.observe(containerRef.current);
-
-    return () => {
-      observer.disconnect();
       if (resizeTimerRef.current) clearTimeout(resizeTimerRef.current);
-      inst.terminal.dispose();
-      instanceRef.current = null;
-    };
-  }, []);
+      resizeTimerRef.current = setTimeout(() => {
+        onResize?.(terminal.cols, terminal.rows);
+      }, 150);
+    }, [onResize]);
 
-  useEffect(() => {
-    if (writeData && instanceRef.current) {
-      instanceRef.current.terminal.write(writeData);
-    }
-  }, [writeData]);
+    useEffect(() => {
+      if (!containerRef.current) return;
 
-  return (
-    <div
-      ref={containerRef}
-      style={{ width: "100%", height: "100%", overflow: "hidden" }}
-    />
-  );
-}
+      const inst = createTerminal(containerRef.current);
+      instanceRef.current = inst;
+
+      const encoder = new TextEncoder();
+      inst.terminal.onData((data) => {
+        onData?.(encoder.encode(data));
+      });
+
+      const observer = new ResizeObserver(() => handleResize());
+      observer.observe(containerRef.current);
+
+      return () => {
+        observer.disconnect();
+        if (resizeTimerRef.current) clearTimeout(resizeTimerRef.current);
+        inst.terminal.dispose();
+        instanceRef.current = null;
+      };
+    }, []);
+
+    return (
+      <div
+        ref={containerRef}
+        style={{ width: "100%", height: "100%", overflow: "hidden" }}
+      />
+    );
+  },
+);
+
+export default TerminalView;
