@@ -1,4 +1,5 @@
 import { existsSync, realpathSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
 import path from "node:path";
 import type { SandboxPath } from "@couch/shared";
@@ -7,14 +8,25 @@ const HOME = homedir();
 
 const BUILTIN_RW_PATHS = [`${HOME}/.claude`, "/tmp", `${HOME}/.npm`, `${HOME}/.cache`];
 
+function isBwrapAvailable(): boolean {
+  try {
+    execFileSync("which", ["bwrap"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export interface SandboxConfig {
   enabled: boolean;
   allowedPaths: SandboxPath[];
   approvedRoots: string[];
 }
 
+const bwrapAvailable = isBwrapAvailable();
+
 const DEFAULT_CONFIG: SandboxConfig = {
-  enabled: true,
+  enabled: bwrapAvailable,
   allowedPaths: [],
   approvedRoots: [HOME, "/tmp"],
 };

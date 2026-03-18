@@ -7,6 +7,7 @@ import { SessionManager } from "./session/manager.js";
 import { writeFileSync, readFileSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
+import { getSandboxConfig } from "./session/sandbox.js";
 
 const port = parseInt(process.argv.find((_, i, a) => a[i - 1] === "--port") ?? "3400", 10);
 const bind = process.argv.find((_, i, a) => a[i - 1] === "--bind") ?? "0.0.0.0";
@@ -34,7 +35,9 @@ const server = serve(
     hostname: bind,
   },
   async (info) => {
+    const sandbox = getSandboxConfig();
     console.log(`Couch server listening on http://${bind}:${info.port}`);
+    console.log(`Sandbox: ${sandbox.enabled ? "enabled" : "disabled (bwrap not found)"}`);
     console.log(`Auth token: ${ephemeralToken}`);
 
     // Generate pre-shared token if not yet set
